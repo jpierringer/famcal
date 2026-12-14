@@ -824,6 +824,7 @@ img.fg.lk-burnt{filter:drop-shadow(0 0 .5em rgba(255,120,30,.35)) saturate(.95)!
 .looks label.pill.on{opacity:1;background:color-mix(in srgb,var(--accent) 16%,var(--card));box-shadow:inset 0 0 0 1.5px var(--accent)}
 .looks input{position:absolute;opacity:0;pointer-events:none}
 .ssrow.dcal .cdot{width:10px;height:10px;border-radius:50%;background:var(--c);display:inline-block;margin-right:2px}
+.av.screen{background:var(--card);box-shadow:inset 0 0 0 1.5px var(--line);display:inline-grid;place-items:center}
 .albums{display:flex;gap:6px;overflow-x:auto;margin:6px 0 4px;padding-bottom:2px}
 .albums .pill{flex:none}
 .albums .pill.on{background:color-mix(in srgb,var(--c) 20%,var(--card));box-shadow:inset 0 0 0 1.5px var(--c)}
@@ -1041,9 +1042,10 @@ const COUNTDOWN_RE = /vacation|trip|wedding|baby|due date|birthday|bday|graduat|
 const daysUntil = d => Math.round((parseYmd(d) - parseYmd(todayStr())) / 864e5);
 function cdShort(n){ return n === 0 ? 'Today!' : n === 1 ? '1 day' : `${n} days`; }
 function cdWeeks(n){ if(n < 14) return ''; const w = Math.floor(n/7), r = n % 7; return `${w} weeks${r ? `, ${r} day${r>1?'s':''}` : ''}`; }
-const hasCountdown = e => e.countdown && !e.repeat && e.starts_on && daysUntil(e.starts_on) >= 0;
+const hasCountdown = e => !!(e.countdown && e.starts_on && (!e.repeat ? daysUntil(e.starts_on) >= 0 : e.repeat === 'yearly' && cdTarget(e)));
+const cdView = e => { const v = view(e); if(e.repeat !== 'yearly') return v; const t = cdTarget(e); return { ...v, starts_on:t, _occ:t, _start:e.starts_on }; };   // a birthday counts to its next one
 function countdowns(){
-  return S.events.filter(e => hasCountdown(e) && !hidden(e) && passesFilter(e)).map(view)
+  return S.events.filter(e => hasCountdown(e) && !hidden(e) && passesFilter(e)).map(cdView)
     .sort((a,b) => a.starts_on.localeCompare(b.starts_on));
 }
 const escRe = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1138,6 +1140,7 @@ const REPEAT_RULES = [
   [`(?:on\\s+)?the\\s+(first|1st|second|2nd|third|3rd|fourth|4th|last)\\s+(${DW})\\s+of\\s+(?:the|each|every)\\s+month`, m => ({ repeat:'monthly_day', nth:NTH[m[1].toLowerCase()], dow:dw(m[2]) })],
   [`(?:(?:every|each)\\s+month|monthly)\\s+on\\s+the\\s+(\\d{1,2})(?:st|nd|rd|th)?|(?:on\\s+)?the\\s+(\\d{1,2})(?:st|nd|rd|th)?\\s+of\\s+(?:every|each)\\s+month`, m => ({ repeat:'monthly_date', dom:+(m[1] || m[2]) })],
   [`(?:every|each)\\s+month|monthly`, () => ({ repeat:'monthly_date' })],
+  [`(?:every|each)\\s+year|yearly|annually`, () => ({ repeat:'yearly' })],
   [`(?:every|each)\\s+(${DWL})`, m => ({ repeat:'weekly', days:dws(m[1]) })],
   [`(?:(?:every|each)\\s+week|weekly)(?:\\s+on\\s+(${DWL}))?`, m => ({ repeat:'weekly', days:m[1] ? dws(m[1]) : null })],
   [`(?:on\\s+)?(${DWPL}(?:\\s*(?:,|&|\\+|and)\\s*${DWPL})*)`, m => ({ repeat:'weekly', days:dws(m[1]) })],
@@ -1291,7 +1294,7 @@ const admins = calId => calPeople(calId).filter(m => m._cm.is_admin);
 // Shown calendars, plus anything you were @tagged on even if its calendar is hidden
 const inView = e => calShown(e.family_id) || (!isDisplay() && (e.invitees || []).includes(S.me?.id));   // a shared screen isn't a person
 function applyView(){
-  S.events = S.evAll.filter(inView);
+  S.events = S.evAll.filter(e => inView(e) && !(isDisplay() && e.kind === 'list' && isSecret(e)));   // private lists never show on a shared screen
   const ids = new Set(S.cm.filter(r => !r.removed_at && calShown(r.family_id)).map(r => r.member_id));
   S.members = (S.allMembers || []).filter(m => ids.has(m.id));
   if(S.me && !S.members.some(m => m.id === S.me.id)) S.members.unshift(S.me);
@@ -1302,7 +1305,11 @@ function defaultCal(){                                    // where new things go
 }
 function view(ev){ const p = S.privates[ev.id]; return p ? {...ev, title:p.title, notes:p.notes, place:p.place, sticker:p.sticker} : ev; }
 const isSecret = ev => ev.kind === 'private' || !!ev.is_private;
-const hidden = ev => isSecret(ev) && ev.owner_id !== S.me?.id && !(ev.invitees || []).includes(S.me?.id);
+// Private things show as "busy" to everyone else — and on a shared screen to everyone, whoever it's signed in as
+const hidden = ev => isSecret(ev) && (isDisplay() || (ev.owner_id !== S.me?.id && !(ev.invitees || []).includes(S.me?.id)));
+// A shared screen at rest belongs to nobody: no "You're invited", no "Added by you". While someone's writing, it's them.
+function atRest(){ try{ return isDisplay() && !PEN.who; }catch(e){ return isDisplay(); } }
+const viewerId = () => atRest() ? null : S.me?.id;
 // One featured list per calendar (stored on the calendar, so featuring another replaces it). Private lists never qualify.
 function featuredList(calId){
   if(!calId) return featuredLists()[0] || null;
@@ -1356,8 +1363,29 @@ function ruleHits(e, d){
     case 'biweekly': return repDays(e).includes(dowOf(d)) && Math.round((parseYmd(weekStart(d)) - parseYmd(weekStart(st))) / 6048e5) % 2 === 0;
     case 'monthly_date': return d.slice(8, 10) === st.slice(8, 10);
     case 'monthly_day': { if(dowOf(d) !== dowOf(st)) return false; const n = nthOf(st); return n === 5 ? isLastWd(d) : Math.ceil(+d.slice(8, 10) / 7) === n; }
+    case 'yearly': return d.slice(5) === st.slice(5) || (st.slice(5) === '02-29' && !isLeap(+d.slice(0, 4)) && d.slice(5) === '02-28');   // leap-day birthdays land on Feb 28
   }
   return false;
+}
+const isLeap = y => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+const monthDay = d => parseYmd(d).toLocaleDateString(undefined, { month:'short', day:'numeric' });
+// The next time a yearly event comes round (today counts), or null once the series has ended
+function nextYearly(e, from){
+  from = from || todayStr(); const md = e.starts_on.slice(5), y0 = +from.slice(0, 4);
+  for(let y = y0; y <= y0 + 2; y++){
+    const d = md === '02-29' && !isLeap(y) ? `${y}-02-28` : `${y}-${md}`;
+    if(d >= from && d >= e.starts_on && occursOn(e, d)) return d;
+  }
+  return null;
+}
+// Which date a countdown counts to: a yearly event's next one, otherwise its own date
+const cdTarget = e => e.repeat === 'yearly' ? (e._occ && e._occ >= todayStr() ? e._occ : nextYearly({ ...e, starts_on:e._start || e.starts_on })) : e.starts_on;
+// "Turns 12" / "25th anniversary" when a yearly event started in an earlier year
+function yearsTag(v){
+  if(v.repeat !== 'yearly' || !v._occ || !v._start) return '';
+  const n = +v._occ.slice(0, 4) - +v._start.slice(0, 4); if(n < 1) return '';
+  const t = (v.title || '').toLowerCase();
+  return /birthday|bday|b-day/.test(t) ? `turns ${n}` : /anniversary/.test(t) ? `${ordinal(n)} anniversary` : `${ordinal(n)} year`;
 }
 function occursOn(e, d){
   if(!e.repeat || !e.starts_on) return e.starts_on === d;
@@ -1370,7 +1398,7 @@ function eventsOn(d, src){
   const out = [];
   for(const e of (src || S.events)){
     if(!e.repeat){ if(e.starts_on === d) out.push(e); }
-    else if(occursOn(e, d)) out.push({ ...e, starts_on:d, _occ:d });
+    else if(occursOn(e, d)) out.push({ ...e, starts_on:d, _occ:d, _start:e.starts_on });
   }
   return out;
 }
@@ -1381,7 +1409,7 @@ function repeatLabel(e, short){
   const dl = ds.length > 2 ? ds.slice(0, -1).join(', ') + ' & ' + ds.at(-1) : ds.join(' & ');
   const n = nthOf(e.starts_on);
   let t = { daily:'Every day', weekdays:'Every weekday', weekly:`Every ${dl}`, biweekly:`Every other ${dl}`,
-    monthly_date:`Monthly on the ${ordinal(+e.starts_on.slice(8, 10))}`, monthly_day:`Monthly on the ${n === 5 ? 'last' : ordinal(n)} ${DOW_SHORT[dowOf(e.starts_on)]}` }[e.repeat] || 'Repeats';
+    monthly_date:`Monthly on the ${ordinal(+e.starts_on.slice(8, 10))}`, monthly_day:`Monthly on the ${n === 5 ? 'last' : ordinal(n)} ${DOW_SHORT[dowOf(e.starts_on)]}`, yearly:`Every year on ${monthDay(e.starts_on)}` }[e.repeat] || 'Repeats';
   if(!short && e.repeat_until) t += ` until ${shortDate(e.repeat_until)}`;
   return t;
 }
@@ -1397,7 +1425,8 @@ function icsRule(e){
   if(!e.repeat) return '';
   const days = repDays(e).map(i => DOW_ICS[i]).join(','), n = nthOf(e.starts_on);
   let r = { daily:'FREQ=DAILY', weekdays:'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', weekly:`FREQ=WEEKLY;BYDAY=${days}`, biweekly:`FREQ=WEEKLY;INTERVAL=2;BYDAY=${days}`,
-    monthly_date:`FREQ=MONTHLY;BYMONTHDAY=${+e.starts_on.slice(8, 10)}`, monthly_day:`FREQ=MONTHLY;BYDAY=${n === 5 ? -1 : n}${DOW_ICS[dowOf(e.starts_on)]}` }[e.repeat];
+    monthly_date:`FREQ=MONTHLY;BYMONTHDAY=${+e.starts_on.slice(8, 10)}`, monthly_day:`FREQ=MONTHLY;BYDAY=${n === 5 ? -1 : n}${DOW_ICS[dowOf(e.starts_on)]}`,
+    yearly:e.starts_on.slice(5) === '02-29' ? 'FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=-1' : 'FREQ=YEARLY' }[e.repeat];
   if(e.repeat_until) r += `;UNTIL=${e.repeat_until.replace(/-/g, '')}T235959`;
   return `RRULE:${r}\r\n`;
 }
@@ -1485,7 +1514,7 @@ function LocalBackend(){
       save(); return ev;
     },
     async deleteEvent(id){ db.events = db.events.filter(e => e.id!==id && e.series_id!==id); ['items','rsvps','reactions'].forEach(k => db[k] = db[k].filter(x => x.event_id!==id)); save(); },
-    async addItems(eid, texts){ const base = Date.now(); texts.forEach((t,k) => db.items.push({id:uid(), event_id:eid, family_id:evCal(eid), text:t, done:false, done_by:null, position:base+k})); save(); },
+    async addItems(eid, texts, calId){ const base = Date.now(); texts.forEach((t,k) => db.items.push({id:uid(), event_id:eid, family_id:calId || evCal(eid), text:t, done:false, done_by:null, position:base+k})); save(); },
     async setItem(id, patch){ const it = db.items.find(i => i.id===id); if(it) Object.assign(it, patch); save(); },
     async deleteItem(id){ db.items = db.items.filter(i => i.id!==id); save(); },
     async setRsvp(eid, status){ db.rsvps = db.rsvps.filter(r => !(r.event_id===eid && r.member_id===db.meId)); if(status) db.rsvps.push({event_id:eid, member_id:db.meId, family_id:evCal(eid), status}); save(); },
@@ -1554,6 +1583,7 @@ function SupaBackend(){
   const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { db:{ schema:SCHEMA }, auth:{ persistSession:true, autoRefreshToken:true } });
   let meId = null;
   const evCal = eid => S.evAll.find(e => e.id === eid)?.family_id;          // every row is filed under its event's calendar
+  const base0 = () => Date.now() / 1000;
   const ok = ({data, error}) => { if(error) throw new Error(error.message); return data; };
   const rpc = async (fn, args) => ok(await sb.rpc(fn, args));
   return {
@@ -1624,7 +1654,9 @@ function SupaBackend(){
     },
     async deleteEvent(id){ ok(await sb.from('events').delete().eq('id', id)); },
     async patchEvent(id, patch){ const r = await sb.from('events').update(patch).eq('id', id); if(r.error && /repeat/.test(r.error.message)) throw new Error('Run the latest schema.sql in Supabase to use repeating events'); ok(r); },
-    async addItems(eid, texts){ const base = Date.now()/1000; ok(await sb.from('list_items').insert(texts.map((t,k) => ({event_id:eid, family_id:evCal(eid), text:t, position:base + k/1000})))); },
+    // A brand-new list isn't in S.evAll yet, so the caller passes its calendar; items must be filed under the same calendar as their list
+    async addItems(eid, texts, calId){ const fam = calId || evCal(eid); if(!fam) throw new Error('Couldn’t tell which calendar this list is on — pull down to refresh and try again');
+      ok(await sb.from('list_items').insert(texts.map((t,k) => ({event_id:eid, family_id:fam, text:t, position:base0() + k/1000})))); },
     async setItem(id, patch){ ok(await sb.from('list_items').update(patch).eq('id', id)); },
     async deleteItem(id){ ok(await sb.from('list_items').delete().eq('id', id)); },
     async setRsvp(eid, status){
@@ -1733,7 +1765,7 @@ function renderSide(){
   const lists = S.events.filter(e => e.kind==='list' && passesFilter(e) && (!e.starts_on || e.starts_on >= addDays(t,-7))).map(view)
     .sort((a,b) => (a.starts_on ? 1 : 0) - (b.starts_on ? 1 : 0) || String(a.starts_on).localeCompare(String(b.starts_on)));
   el.innerHTML = `
-    <div class="brand"><img src="${APP_ICON}" alt="">${multiCal() ? '' : `<b>${esc(S.cals[0]?.name || 'Calendar')}</b>`}${sharedPhotos() ? '<button class="gear" data-photos aria-label="Family photos" title="Family photos">🖼️</button>' : ''}<button class="gear" data-settings aria-label="Settings" title="Settings">⚙️</button><button data-me aria-label="Me" title="You">${avatar(S.me)}</button></div>
+    <div class="brand"><img src="${APP_ICON}" alt="">${multiCal() ? '' : `<b>${esc(S.cals[0]?.name || 'Calendar')}</b>`}${sharedPhotos() ? '<button class="gear" data-photos aria-label="Family photos" title="Family photos">🖼️</button>' : ''}<button class="gear" data-settings aria-label="Settings" title="Settings">⚙️</button><button data-me aria-label="Me" title="${atRest() ? 'Shared screen' : 'You'}">${atRest() ? '<span class="av screen">🖥️</span>' : avatar(S.me)}</button></div>
     ${writableCals().length ? '<button class="newbtn" data-new>＋ New <kbd>N</kbd></button>' : ''}
     <button class="snav ${S.tab==='cal'?'on':''}" data-tab="cal"><span>📅</span>Calendar</button>
     <button class="snav ${S.tab==='lists'?'on':''}" data-tab="lists"><span>☑️</span>Lists<small>${lists.length || ''}</small></button>
@@ -1754,7 +1786,7 @@ function renderTop(){
   const sel = parseYmd(S.sel);
   $('#monthTxt').textContent = sel.toLocaleDateString(undefined, {month:'long'}) + (sel.getFullYear() !== new Date().getFullYear() ? ' ' + sel.getFullYear() : '');
   $('#jump').value = S.sel;
-  $('#meBtn').innerHTML = avatar(S.me);
+  $('#meBtn').innerHTML = atRest() ? '<span class="av screen" title="Shared screen">🖥️</span>' : avatar(S.me);
   $('#photoBtn').classList.toggle('hidden', !sharedPhotos());
   $('#todayBtn').classList.toggle('hidden', inRange(todayStr()));
   document.querySelectorAll('.viewsw button').forEach(b => b.classList.toggle('on', b.dataset.view === S.view));
@@ -1936,7 +1968,7 @@ function card(ev){
   }
   let h = `<div class="card${isFeatured(v) ? ' feat' : ''}" style="--c:${esc(evColor(v))}" ${openAttr(v)}>${isFeatured(v) ? '<div class="feattag">⭐ Featured list</div>' : ''}`;
   { const st = v.sticker || autoSticker(`${v.title || ''} ${v.place || ''}`, v.family_id || null); if(st) h += canWrite(v.family_id) ? `<button class="sticker" data-react="${esc(st)}" data-id="${v.id}" title="React with ${esc(st)}" aria-label="React with ${esc(st)}">${esc(st)}</button>` : `<span class="sticker">${esc(st)}</span>`; }
-  h += `<div class="when">${esc(whenText(v, withDay))}${v.repeat ? ' · 🔁' : ''}${wxEventTag(v)}${isSecret(v) ? (v.invitees?.length ? ' · 🔒 private' : ' · 🔒 only you') : ''}${hasCountdown(v) ? `<span class="cdb">⏳ ${cdShort(daysUntil(v.starts_on))}</span>` : ''}</div><div class="ttl">${esc(v.title || 'Untitled')}</div>`;
+  h += `<div class="when">${esc(whenText(v, withDay))}${v.repeat ? ' · 🔁' : ''}${wxEventTag(v)}${isSecret(v) ? (v.invitees?.length ? ' · 🔒 private' : ' · 🔒 only you') : ''}${yearsTag(v) ? ` · 🎂 ${esc(yearsTag(v))}` : ''}${hasCountdown(v) && daysUntil(cdTarget(v)) >= 0 ? `<span class="cdb">⏳ ${cdShort(daysUntil(cdTarget(v)))}</span>` : ''}</div><div class="ttl">${esc(v.title || 'Untitled')}</div>`;
   const meta = [];
   meta.push(avatar(o,'sm'));
   if(multiCal()) meta.push(`<span class="caltag" style="--c:${esc(evColor(v))}">${esc(calEmoji(v.family_id))} ${esc(calName(v.family_id))}</span>`);
@@ -1944,11 +1976,11 @@ function card(ev){
   if(v.invitees?.length){
     meta.push(`<span class="people">${v.invitees.map(id => { const m = member(id); return m ? `<span class="av sm ${asksRsvp(v) ? (rsvpOf(v,id)||'') : ''}" style="--c:${esc(m.color)}">${esc(m.emoji)}</span>` : ''; }).join('')}</span>`);
   }
-  const mine = asksRsvp(v) && v.invitees?.includes(S.me.id) ? myRsvp(v) : null;
+  const me = viewerId(), mine = me && asksRsvp(v) && v.invitees?.includes(me) ? myRsvp(v) : null;
   if(mine) meta.push(`<span class="mine ${mine}">${mine==='yes' ? "You're in" : "Can't make it"}</span>`);
   if(v.kind === 'list'){ const it = itemsOf(v.id); meta.push(`<span class="progress">${it.filter(i=>i.done).length}/${it.length}</span>`); }
   h += `<div class="meta">${meta.join('')}</div>`;
-  if(asksRsvp(v) && v.invitees?.includes(S.me.id) && !mine && v.owner_id !== S.me.id){
+  if(me && asksRsvp(v) && v.invitees?.includes(me) && !mine && v.owner_id !== me){
     h += `<div class="rsvp"><button class="y" data-rsvp="yes" data-id="${v.id}">👍 I'm in</button><button data-rsvp="no" data-id="${v.id}">Can't</button></div>`;
   }
   if(v.kind === 'list') h += listHTML(v, cardMax);
@@ -1967,7 +1999,7 @@ function listHTML(v, max){
 function reactsHTML(v, onCard){
   const rs = S.reactions.filter(r => r.event_id === v.id);
   if(!rs.length && !onCard) return '';
-  const g = {}; rs.forEach(r => { (g[r.sticker] = g[r.sticker] || {who:[], me:false}).who.push(r.member_id); if(r.member_id === S.me.id) g[r.sticker].me = true; });
+  const g = {}; rs.forEach(r => { (g[r.sticker] = g[r.sticker] || {who:[], me:false}).who.push(r.member_id); if(r.member_id === viewerId()) g[r.sticker].me = true; });
   const chips = Object.entries(g).map(([st, x]) => {
     const people = x.who.map(member).filter(Boolean);
     const faces = people.slice(0, 3).map(m => esc(m.emoji)).join('') + (people.length > 3 ? `+${people.length - 3}` : '');
@@ -2132,7 +2164,7 @@ function openDetail(id, quiet, occ){
   const myR = new Set(S.reactions.filter(r => r.event_id===id && r.member_id===S.me.id).map(r => r.sticker));
   let h = v.sticker ? `<span class="bigsticker">${esc(v.sticker)}</span>` : '';
   h += `<span class="kindtag">${KINDS.find(k=>k.k===v.kind).ic} ${KINDS.find(k=>k.k===v.kind).name}</span><h3 style="margin-top:8px">${esc(v.title)}</h3>`;
-  if(hasCountdown(v)){ const n = daysUntil(v.starts_on), o2 = member(v.owner_id) || {color:'#ff6b4a'};
+  if(hasCountdown(v)){ const n = daysUntil(cdTarget(v)), o2 = member(v.owner_id) || {color:'#ff6b4a'};
     h += n === 0 ? `<div class="cdbig" style="--c:${esc(o2.color)}"><b>🎉</b><span>It’s today!</span></div>`
       : `<div class="cdbig" style="--c:${esc(o2.color)}"><b>${n}</b><span>day${n>1?'s':''} to go${cdWeeks(n) ? `<small>${cdWeeks(n)}</small>` : ''}</span></div>`; }
   if(canWrite(v.family_id)) h += `<div class="tray" data-stop>${REACT.map(s => `<button class="${myR.has(s)?'on':''}" data-react="${s}" data-id="${id}">${s}</button>`).join('')}</div>`;
@@ -2142,14 +2174,14 @@ function openDetail(id, quiet, occ){
   if(v.repeat) h += `<div class="drow"><span class="ic">🔁</span><span>${esc(repeatLabel(ev0))}</span></div>`;
   else if(v.series_id) h += `<div class="drow"><span class="ic">🔁</span><span>Changed just this once${S.events.find(x => x.id === v.series_id) ? ` · usual: ${esc(repeatLabel(S.events.find(x => x.id === v.series_id)))}` : ''}</span></div>`;
   if(v.place) h += `<div class="drow"><span class="ic">📍</span><a href="https://maps.apple.com/?q=${encodeURIComponent(v.place)}" target="_blank" rel="noopener">${esc(v.place)}</a></div>`;
-  h += `<div class="drow"><span class="ic">${avatar(o,'sm')}</span><span>Added by ${esc(mine ? 'you' : o.name)}</span></div>`;
+  h += `<div class="drow"><span class="ic">${avatar(o,'sm')}</span><span>Added by ${esc(mine && !atRest() ? 'you' : o.name)}</span></div>`;
   if(multiCal()) h += `<div class="drow"><span class="ic" style="color:${esc(evColor(v))}">●</span><span>${esc(calEmoji(v.family_id))} ${esc(calName(v.family_id))}</span></div>`;
   if(v.invitees?.length){
     h += `<div class="drow" style="flex-wrap:wrap"><span class="ic">👥</span>${v.invitees.map(mid => { const m = memberIn(mid, v.family_id); if(!m) return ''; const r = asksRsvp(v) ? rsvpOf(v, mid) : null;
       return `<span style="display:inline-flex;align-items:center;gap:5px;margin-right:10px">${avatar(m,'sm')}${esc(firstName(m.name))}${r==='yes'?' ✅':r==='no'?' ❌':asksRsvp(v)?' ⏳':''}</span>`; }).join('')}</div>`;
   }
   if(v.notes) h += `<div class="drow"><span class="ic">📝</span><span style="white-space:pre-wrap">${esc(v.notes)}</span></div>`;
-  if(asksRsvp(v) && v.invitees?.includes(S.me.id) && !mine){
+  if(viewerId() && asksRsvp(v) && v.invitees?.includes(S.me.id) && !mine){
     const r = myRsvp(v);
     h += `<div class="rsvp"><button class="${r==='yes'?'y':''}" data-rsvp="yes" data-id="${id}">👍 I'm in</button><button class="${r==='no'?'y':''}" style="${r==='no'?'background:var(--bad)':''}" data-rsvp="no" data-id="${id}">Can't</button></div>`;
   }
@@ -2162,7 +2194,7 @@ function openDetail(id, quiet, occ){
   if(v.kind === 'list') h += isSecret(v)
     ? `<div class="hint" style="margin:10px 2px 0">🔒 Private lists can’t be featured.</div>`
     : canWrite(v.family_id) ? `<button class="tog ${isFeatured(v) ? 'on' : ''}" data-feature="${id}" style="margin-top:8px"><span>⭐</span><div style="flex:1">Feature on ${multiCal() ? esc(calName(v.family_id)) : 'the calendar'}${featuredList(v.family_id) && !isFeatured(v) ? `<small class="togsub">Replaces “${esc(view(featuredList(v.family_id)).title)}”</small>` : `<small class="togsub">Shows on everyone’s calendar and the wall display</small>`}</div><i class="sw"></i></button>` : '';
-  if(mine && !v.repeat && v.starts_on && daysUntil(v.starts_on) >= 0) h += `<button class="tog ${v.countdown ? 'on' : ''}" data-cdtoggle="${id}" style="margin-top:8px"><span>⏳</span>Show a countdown<i class="sw"></i></button>`;
+  if(mine && v.starts_on && (!v.repeat ? daysUntil(v.starts_on) >= 0 : v.repeat === 'yearly')) h += `<button class="tog ${v.countdown ? 'on' : ''}" data-cdtoggle="${id}" style="margin-top:8px"><span>⏳</span>Show a countdown<i class="sw"></i></button>`;
   if(quiet && $('#sheet').classList.contains('on')){ const sc = $('#sheet').scrollTop; $('#sheet').innerHTML = `<div class="grab"></div>` + h; $('#sheet').scrollTop = sc; }
   else openSheet(h);
 }
@@ -2246,7 +2278,7 @@ function draft(){
   if(end && start && end <= start) end = null;
   const title = p.title || (kind==='list' && (p.items.length || extra.length) ? 'List' : '');
   const sticker = C.stickerManual ? C.sticker : autoSticker(title + ' ' + (p.place||''));
-  const countdown = !!date && !rep && (C.cdManual ? C.countdown : COUNTDOWN_RE.test(title));
+  const countdown = !!date && (!rep || rep.repeat === 'yearly') && (C.cdManual ? C.countdown : COUNTDOWN_RE.test(title));
   const isPrivate = kind === 'list' && !!C.listPrivate;
   return { _p:p, cal:calId, rep, isPrivate, countdown, kind, title, date, start, end, people: p.people, place:p.place, items:[...p.items, ...extra], sticker, notes:$('#cNotes').value.trim() || null };
 }
@@ -2281,13 +2313,15 @@ function updateComposer(){
     const opts = [['none', 'Doesn’t repeat'], ['daily', 'Every day'], ['weekdays', 'Every weekday (Mon–Fri)'],
       ['weekly', multi && cur === 'weekly' ? repeatLabel({ repeat:'weekly', repeat_days:r.days, starts_on:dd }, true) : `Every week on ${wd}`],
       ['biweekly', multi && cur === 'biweekly' ? repeatLabel({ repeat:'biweekly', repeat_days:r.days, starts_on:dd }, true) : `Every other ${wd}`],
-      ['monthly_date', `Monthly on the ${ordinal(+dd.slice(8, 10))}`], ['monthly_day', `Monthly on the ${n === 5 ? 'last' : ordinal(n)} ${wd}`]];
+      ['monthly_date', `Monthly on the ${ordinal(+dd.slice(8, 10))}`], ['monthly_day', `Monthly on the ${n === 5 ? 'last' : ordinal(n)} ${wd}`],
+      ['yearly', `Every year on ${monthDay(dd)}`]];
     p += `<label class="p ${r ? 'cdp' : 'off'}">🔁 ${r ? esc(repeatLabel({ repeat:r.repeat, repeat_days:r.days, starts_on:dd }, true)) : 'Repeat'}<select id="cRepeat" aria-label="Repeat">${opts.map(([k, l]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span class="car">▾</span></label>`;
     if(r) p += `<label class="p ${r.until ? '' : 'off'}">${r.until ? 'until ' + esc(shortDate(r.until)) : '∞ No end date'}<input type="date" id="cUntil" min="${dd}" value="${r.until || ''}"></label>`
       + (r.until ? `<button class="p off" id="cUntilClear">✕ end</button>` : '');
   }
   if(d.kind === 'list') p += `<button class="p ${d.isPrivate ? 'cdp' : 'off'}" id="cListPriv">🔒 ${d.isPrivate ? 'Private list' : 'Private'}</button>`;
-  if(d.date && !d.rep) p += `<button class="p ${d.countdown ? 'cdp' : 'off'}" id="cCountdown">⏳ ${d.countdown ? (daysUntil(d.date) >= 0 ? cdShort(daysUntil(d.date)) + ' to go' : 'Countdown') : 'Countdown'}</button>`;
+  const cdTo = d.rep && d.rep.repeat === 'yearly' && d.date ? nextYearly({ starts_on:d.date, repeat:'yearly', id:'_draft' }) : d.date;
+  if(d.date && (!d.rep || d.rep.repeat === 'yearly')) p += `<button class="p ${d.countdown ? 'cdp' : 'off'}" id="cCountdown">⏳ ${d.countdown ? (cdTo && daysUntil(cdTo) >= 0 ? cdShort(daysUntil(cdTo)) + ' to go' : 'Countdown') : 'Countdown'}</button>`;
   if(d.place) p += `<span class="p">📍 ${esc(d.place)}</span>`;
   if(d.people.length) p += `<span class="p">${d.people.map(id => avatar(member(id),'sm')).join('')} ${d.people.length===contributorsOf(d.cal).length && d.people.length > 1 ? 'Everyone' : d.people.map(id => esc(firstName(memberIn(id, d.cal)?.name))).join(', ')}</span>`;
   $('#cPills').innerHTML = p;
@@ -2493,7 +2527,7 @@ async function saveComposer(){
   try{ localStorage.setItem('famcal-lastcal', d.cal); }catch(e){}
   const ev = { id:C.id || undefined, family_id:d.cal, is_private:d.isPrivate, countdown:d.countdown, kind:d.kind, title:d.title || 'Untitled', notes:d.notes, place:d.place || null, starts_on:d.date,
     start_time:d.start, end_time:d.end, sticker:d.sticker || null, invitees:d.people };
-  if(d.rep){ Object.assign(ev, { repeat:d.rep.repeat, repeat_days:(d.rep.repeat === 'weekly' || d.rep.repeat === 'biweekly') ? (d.rep.days && d.rep.days.length ? d.rep.days : [dowOf(d.date)]) : null, repeat_until:d.rep.until || null, countdown:false }); }
+  if(d.rep){ Object.assign(ev, { repeat:d.rep.repeat, repeat_days:(d.rep.repeat === 'weekly' || d.rep.repeat === 'biweekly') ? (d.rep.days && d.rep.days.length ? d.rep.days : [dowOf(d.date)]) : null, repeat_until:d.rep.until || null, countdown:d.rep.repeat === 'yearly' ? !!d.countdown : false }); }
   else if(C.bRep && C.scope !== 'one') Object.assign(ev, { repeat:null, repeat_days:null, repeat_until:null, clearRepeat:true });
   const series = C.scope && S.events.find(x => x.id === C.id);
   if(C.scope === 'one'){ delete ev.id; Object.assign(ev, { series_id:C.id, series_date:C.occ }); }        // a one-off that takes that date's place
@@ -2501,7 +2535,8 @@ async function saveComposer(){
   try{
     const saved = await B.saveEvent(ev);
     if(C.scope === 'future' && series) await B.patchEvent(series.id, { repeat_until:addDays(C.occ, -1) });
-    if(d.kind === 'list' && d.items.length) await B.addItems(saved.id, d.items);
+    if(!ev.id && !C.scope){ C.id = saved.id; }                                  // if a later step fails, trying again updates this one instead of adding a copy
+    if(d.kind === 'list' && d.items.length) await B.addItems(saved.id, d.items, saved.family_id || d.cal);
     const wasEdit = C.editing; closeComposer();
     if(d.kind !== 'private' || d.people.length) B.notify(!wasEdit ? {type:'event', action:'created', event_id:saved.id, count:d.items.length}
       : (d.kind === 'list' && d.items.length) ? {type:'items', event_id:saved.id, texts:d.items} : {type:'event', action:'updated', event_id:saved.id});
@@ -3069,7 +3104,7 @@ document.addEventListener('click', e => {
   if(!t) return;
   const d = t.dataset;
   if(d.new !== undefined){ openComposer(); return; }
-  if(d.me !== undefined){ openMe(); return; }
+  if(d.me !== undefined){ atRest() ? openSettings() : openMe(); return; }
   if(d.clearfilter !== undefined){ S.filter.clear(); render(); return; }
   if(d.wnav){ step(+d.wnav); return; }
   if(d.mnav){ const x = parseYmd(S.sel), m = new Date(x.getFullYear(), x.getMonth() + +d.mnav, 1); S.sel = ymd(m); render(); return; }
@@ -3135,7 +3170,7 @@ document.addEventListener('click', e => {
 });
 $('#scrim').onclick = () => { if(C){ closeComposer(); return; } $('#sheet').onclick = null; closeSheet(); };
 $('#addBtn').onclick = () => openComposer();
-$('#meBtn').onclick = openMe;
+$('#meBtn').onclick = () => atRest() ? openSettings() : openMe();       // a shared screen has no "me" — its button opens settings
 $('#todayBtn').onclick = () => { S.sel = todayStr(); render(); };
 $('#jump').onchange = e => { if(e.target.value){ S.sel = e.target.value; setTab('cal'); } };
 $('#cCancel').onclick = closeComposer;
@@ -3641,7 +3676,7 @@ function ssPanelRender(){
   const tm = now.toLocaleTimeString(undefined, { hour:'numeric', minute:'2-digit' }), mm = tm.match(/^(.*?)\s*([AP]M)$/i);
   const src = dispEvents();                               // just the calendar this screen shows
   const evs = d => eventsOn(d, src).filter(e => e.kind !== 'list').sort(sortEv);
-  const cds = src.filter(e => hasCountdown(e) && !isSecret(e)).map(view).sort((a, b) => a.starts_on.localeCompare(b.starts_on)).slice(0, 3);
+  const cds = src.filter(e => hasCountdown(e) && !isSecret(e)).map(cdView).sort((a, b) => a.starts_on.localeCompare(b.starts_on)).slice(0, 3);
   const feats = dispCals().map(id => featuredList(id)).filter(Boolean).slice(0, 2);
   const lists = src.filter(e => e.kind === 'list' && !e.starts_on && !isSecret(e) && !feats.includes(e)).slice(0, 4);
   const later = []; for(let i = 2; i <= 8 && later.length < 5; i++) evs(addDays(t, i)).forEach(e => later.length < 5 && later.push(e));
@@ -4052,7 +4087,7 @@ const PC_GENERIC = ['Wish you were here! 😊', 'Having a wonderful time at home
 function postcardNotes(){                              // little notes from what's on the calendar (never private things)
   const t = todayStr(), ok = e => !isSecret(e) && e.kind !== 'list', when = e => e.start_time ? ' at ' + fmtTime(e.start_time) : '';
   const notes = [], src = dispEvents();
-  src.filter(e => hasCountdown(e) && !isSecret(e)).map(view).slice(0, 3).forEach(e => { const v = view(e), n = daysUntil(e.starts_on);
+  src.filter(e => hasCountdown(e) && !isSecret(e)).map(cdView).sort((a, b) => a.starts_on.localeCompare(b.starts_on)).slice(0, 3).forEach(e => { const v = view(e), n = daysUntil(e.starts_on);
     notes.push({ text: n === 0 ? `Today’s the day — ${v.title}! 🎉` : n === 1 ? `${v.title} is tomorrow!` : `Only ${n} more days until ${v.title}!`, stamp: stickerOf(v) }); });
   eventsOn(t, src).filter(ok).sort(sortEv).slice(0, 3).forEach(e => { const v = view(e);
     notes.push({ text: `Don’t forget: ${v.title}${when(e)} today.`, stamp: stickerOf(v) }); });
